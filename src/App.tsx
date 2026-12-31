@@ -11,7 +11,7 @@ import { HeroBackdrop } from './components/HeroBackdrop';
 import { TopHud } from './components/TopHud';
 import { GameCarousel } from './components/GameCarousel';
 import { SelectedGameHero } from './components/SelectedGameHero';
-import { GameEditorModal } from './components/GameEditorModal';
+import { GameEditorModal, type GameEditorModalHandle } from './components/GameEditorModal';
 import { SettingsModal, type SettingsModalHandle } from './components/SettingsModal';
 import {
   buildQuickMenuItems,
@@ -67,6 +67,7 @@ export function App() {
   const [isCursorHidden, setIsCursorHidden] = useState(false);
   const [overlay, setOverlay] = useState<ActiveOverlay>('none');
   const settingsRef = useRef<SettingsModalHandle | null>(null);
+  const editorRef = useRef<GameEditorModalHandle | null>(null);
   const cursorIdleTimerRef = useRef<number | null>(null);
   const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
   const [editingGame, setEditingGame] = useState<GameEntry | null>(null);
@@ -487,10 +488,7 @@ export function App() {
       }
 
       if (overlay === 'editor') {
-        if (action === 'back') {
-          soundEngine.playBack();
-          setOverlay('none');
-        }
+        editorRef.current?.handleNavAction(action);
         return;
       }
 
@@ -625,7 +623,7 @@ export function App() {
   // Automatic Controller Polling + Hot-Plug Toasts + Automatic Cursor Hiding
   const { controllers, primaryBrand, lastActiveButton } = useGamepad({
     onAction: (action) => handleInputAction(action, true),
-    disabled: overlay === 'editor',
+    disabled: false,
     trackLastButton: overlay === 'settings',
     onControllerEvent: (type, info) => {
       if (type === 'connected') {
@@ -686,7 +684,14 @@ export function App() {
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.isContentEditable);
-      if (isTyping) return;
+      if (isTyping) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          target.blur();
+          handleInputAction('back');
+        }
+        return;
+      }
 
       switch (e.key) {
         case 'ArrowLeft':
@@ -871,8 +876,10 @@ export function App() {
 
         {overlay === 'editor' && (
           <GameEditorModal
+            ref={editorRef}
             t={t}
             game={editingGame}
+            brand={primaryBrand}
             onClose={() => {
               soundEngine.playBack();
               setOverlay('none');

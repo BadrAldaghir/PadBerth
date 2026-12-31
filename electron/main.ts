@@ -34,7 +34,11 @@ import {
   fetchOnlineArtworkForGame,
 } from './services/artworkDownloader';
 import { runBackgroundAppBoost } from './services/systemBooster';
-import { signalCurtainClose, spawnGameExitWatchdog } from './services/gameWatchdog';
+import {
+  forceFocusWindowNative,
+  signalCurtainClose,
+  spawnGameExitWatchdog,
+} from './services/gameWatchdog';
 
 // Allow calm startup ambient music to begin immediately on app launch without requiring a click
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -251,19 +255,56 @@ async function triggerBackgroundArtworkSync(silent = false): Promise<void> {
   }
 }
 
+function getWindowHwndBigInt(win: BrowserWindow): bigint | null {
+  if (process.platform !== 'win32' || !win || win.isDestroyed()) return null;
+  try {
+    const buf = win.getNativeWindowHandle();
+    if (buf.length >= 8) return buf.readBigInt64LE(0);
+    if (buf.length >= 4) return BigInt(buf.readInt32LE(0));
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+/**
+ * Ensures BOTH the OS BrowserWindow AND the inner Chromium webContents have active input focus,
+ * so keyboard arrows and the Web Gamepad API work immediately with zero mouse click required.
+ */
+function focusRendererInput(win: BrowserWindow, useNativeFallback = false): void {
+  if (!win || win.isDestroyed()) return;
+  app.focus({ steal: true });
+  win.focus();
+  win.webContents.focus();
+  try {
+    win.webContents.sendInputEvent({ type: 'mouseMove', x: 8, y: 8 });
+  } catch {
+    // ignore if webContents not ready yet
+  }
+  void win.webContents
+    .executeJavaScript('try{window.focus();document.body&&document.body.focus();}catch{}', true)
+    .catch(() => {});
+
+  if (useNativeFallback) {
+    const hwnd = getWindowHwndBigInt(win);
+    if (hwnd && hwnd > 0n) {
+      forceFocusWindowNative(hwnd);
+    }
+  }
+}
+
 function enforceConsoleFullscreenOverlay(win: BrowserWindow, extraRetries = false): void {
   if (!win || win.isDestroyed()) return;
   // Temporarily elevate above the Windows taskbar ('screen-saver' Z-order), assert fullscreen,
-  // steal foreground activation, then settle cleanly as an active fullscreen window so the
-  // Windows bottom taskbar stays hidden with ZERO extra clicks required.
+  // steal foreground activation & webContents focus, then settle cleanly so BOTH the taskbar stays
+  // hidden AND controller/keyboard input work immediately with ZERO clicks required.
   const applyOverlay = () => {
     if (!win || win.isDestroyed() || currentMode !== 'console') return;
     win.setAlwaysOnTop(true, 'screen-saver');
     win.setFullScreen(true);
     win.show();
     win.moveTop();
-    app.focus({ steal: true });
-    win.focus();
+    focusRendererInput(win, false);
   };
 
   applyOverlay();
@@ -271,21 +312,25 @@ function enforceConsoleFullscreenOverlay(win: BrowserWindow, extraRetries = fals
   setTimeout(() => {
     if (!win || win.isDestroyed()) return;
     if (currentMode === 'console') {
+      win.setAlwaysOnTop(false);
       win.setFullScreen(true);
-      win.focus();
       win.moveTop();
-      setTimeout(() => {
-        if (!win || win.isDestroyed()) return;
-        win.setAlwaysOnTop(false);
-        if (currentMode === 'console') {
-          win.setFullScreen(true);
-          win.focus();
-        }
-      }, 360);
+      focusRendererInput(win, true);
     } else {
       win.setAlwaysOnTop(false);
     }
-  }, 200);
+  }, 240);
+
+  // Follow-up focus verification after ConsoleCurtain exits or game window finishes teardown
+  setTimeout(() => {
+    if (!win || win.isDestroyed() || isWindowHiddenInTray || currentMode !== 'console') return;
+    focusRendererInput(win, !win.isFocused());
+  }, 620);
+
+  setTimeout(() => {
+    if (!win || win.isDestroyed() || isWindowHiddenInTray || currentMode !== 'console') return;
+    focusRendererInput(win, !win.isFocused());
+  }, 1100);
 
   // On Windows boot, Explorer / OneDrive / Edge can steal focus 2-4s after login.
   // Gently re-assert fullscreen foreground once startup settles if still in Console Mode.
@@ -296,9 +341,9 @@ function enforceConsoleFullscreenOverlay(win: BrowserWindow, extraRetries = fals
         setTimeout(() => {
           if (win && !win.isDestroyed()) {
             win.setAlwaysOnTop(false);
-            if (currentMode === 'console') win.focus();
+            if (currentMode === 'console') focusRendererInput(win, true);
           }
-        }, 300);
+        }, 280);
       }
     }, 2400);
   }
@@ -326,11 +371,23 @@ function createWindow(mode: AppMode, startupBoot = false): BrowserWindow {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
-      backgroundThrottling: true,
+      backgroundThrottling: false,
     },
   });
 
   win.setMenuBarVisibility(false);
+
+  win.on('focus', () => {
+    if (!win.isDestroyed()) {
+      win.webContents.focus();
+    }
+  });
+
+  win.on('show', () => {
+    if (!win.isDestroyed()) {
+      win.webContents.focus();
+    }
+  });
 
   win.on('close', (e) => {
     if (!isQuitting) {
@@ -346,16 +403,37 @@ function createWindow(mode: AppMode, startupBoot = false): BrowserWindow {
     syncControllerWake();
   });
 
+  let isReadyToShow = false;
+  let didFinishLoad = false;
+  let curtainSignaled = false;
+
+  const maybeSignalCurtain = () => {
+    if (curtainSignaled || !isReadyToShow || !didFinishLoad) return;
+    curtainSignaled = true;
+    // Signal native ConsoleCurtain only after React + useGamepad have mounted & painted,
+    // then immediately reinforce webContents focus once ConsoleCurtain hands over foreground.
+    setTimeout(() => {
+      signalCurtainClose();
+      setTimeout(() => focusRendererInput(win, !win.isFocused()), 260);
+    }, 60);
+  };
+
+  win.webContents.once('did-finish-load', () => {
+    didFinishLoad = true;
+    focusRendererInput(win, false);
+    maybeSignalCurtain();
+  });
+
   win.once('ready-to-show', () => {
+    isReadyToShow = true;
     if (currentMode === 'console') {
       enforceConsoleFullscreenOverlay(win, startupBoot);
     } else {
       win.show();
-      win.focus();
+      focusRendererInput(win, false);
     }
     sendToRenderer('event:modeChanged', currentMode);
-    // Signal native ConsoleCurtain to transfer Win32 foreground focus & close itself
-    setTimeout(() => signalCurtainClose(), 60);
+    maybeSignalCurtain();
   });
 
   if (isDev) {

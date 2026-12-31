@@ -172,8 +172,14 @@ export function useGamepad({
       }
     };
 
+    const handleFocusSync = () => {
+      syncConnectedList();
+    };
+
     window.addEventListener('gamepadconnected', handleConnected);
     window.addEventListener('gamepaddisconnected', handleDisconnected);
+    window.addEventListener('focus', handleFocusSync);
+    document.addEventListener('visibilitychange', handleFocusSync);
     syncConnectedList();
 
     let rafId = 0;
@@ -273,6 +279,8 @@ export function useGamepad({
       cancelAnimationFrame(rafId);
       window.removeEventListener('gamepadconnected', handleConnected);
       window.removeEventListener('gamepaddisconnected', handleDisconnected);
+      window.removeEventListener('focus', handleFocusSync);
+      document.removeEventListener('visibilitychange', handleFocusSync);
     };
   }, []);
 

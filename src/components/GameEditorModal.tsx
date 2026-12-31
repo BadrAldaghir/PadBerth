@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   CheckCircle2,
@@ -14,26 +14,35 @@ import {
   Terminal,
   Loader2,
 } from 'lucide-react';
-import type { GameEntry, GameSource } from '../../shared/types';
+import type { ControllerBrand, GameEntry, GameSource } from '../../shared/types';
 import { cleanGameTitle, extractTitleFromPath } from '../../shared/titleCleaner';
 import { EMULATOR_PRESETS, getEmulatorPreset } from '../../shared/emulators';
 import type { TranslationStrings } from '../i18n/translations';
+import type { GamepadAction } from '../hooks/useGamepad';
+import { soundEngine } from '../utils/soundEngine';
+import { ButtonPrompt } from './ButtonPrompt';
+
+export interface GameEditorModalHandle {
+  handleNavAction: (action: GamepadAction) => void;
+}
 
 interface GameEditorModalProps {
   t: TranslationStrings;
   game: GameEntry | null; // null = Add New Game
+  brand?: ControllerBrand;
   onClose: () => void;
   onSaved: (saved: GameEntry) => void;
   onDeleted?: (id: string) => void;
 }
 
-export const GameEditorModal: React.FC<GameEditorModalProps> = ({
+export const GameEditorModal = forwardRef<GameEditorModalHandle, GameEditorModalProps>(({
   t,
   game,
+  brand = 'playstation',
   onClose,
   onSaved,
   onDeleted,
-}) => {
+}, ref) => {
   const isEditing = Boolean(game);
 
   const [title, setTitle] = useState(game?.title ?? '');
@@ -63,6 +72,43 @@ export const GameEditorModal: React.FC<GameEditorModalProps> = ({
   const [fetchingArt, setFetchingArt] = useState(false);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [focusIdx, setFocusIdx] = useState(0);
+  const modalBodyRef = useRef<HTMLFormElement | null>(null);
+
+  const getFocusables = useCallback((): HTMLElement[] => {
+    const container = modalBodyRef.current;
+    if (!container) return [];
+    return Array.from(
+      container.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), input:not(:disabled), textarea:not(:disabled)'
+      )
+    ).filter((el) => {
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+  }, []);
+
+  // Visually highlight the controller-focused control and reveal artwork overlay actions when focused
+  useEffect(() => {
+    const focusables = getFocusables();
+    focusables.forEach((el) => {
+      el.classList.remove('ring-2', 'ring-sky-400', 'ring-offset-2', 'ring-offset-[#0a0e17]');
+      el.closest('[data-art-overlay]')?.classList.remove('!opacity-100');
+    });
+
+    if (focusables.length === 0) return;
+    const clamped = Math.max(0, Math.min(focusIdx, focusables.length - 1));
+    if (clamped !== focusIdx) {
+      setFocusIdx(clamped);
+      return;
+    }
+    const target = focusables[clamped];
+    if (target) {
+      target.classList.add('ring-2', 'ring-sky-400', 'ring-offset-2', 'ring-offset-[#0a0e17]');
+      target.closest('[data-art-overlay]')?.classList.add('!opacity-100');
+      target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [focusIdx, editorMode, coverImage, heroImage, confirmDelete, fetchingArt, saving, getFocusables]);
 
   // Auto-detect installed & remembered emulators when opening the modal
   useEffect(() => {
@@ -149,13 +195,124 @@ export const GameEditorModal: React.FC<GameEditorModalProps> = ({
     }
   };
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  useImperativeHandle(
+    ref,
+    () => ({
+      handleNavAction(action: GamepadAction) {
+        // Quick mode switch with LB / RB (L1 / R1)
+        if (action === 'shoulderLeft' || action === 'shoulderRight') {
+          soundEngine.playNavigate();
+          const nextMode = editorMode === 'pc' ? 'emulator' : 'pc';
+          setEditorMode(nextMode);
+          if (nextMode === 'emulator') {
+            applyEmulatorSelection(selectedEmulatorId);
+          }
+          setFocusIdx(nextMode === 'pc' ? 0 : 1);
+          return;
+        }
+
+        if (action === 'back') {
+          const active = document.activeElement as HTMLElement | null;
+          if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
+            active.blur();
+            soundEngine.playBack();
+            return;
+          }
+          onClose();
+          return;
+        }
+
+        const focusables = getFocusables();
+        if (focusables.length === 0) return;
+
+        const curIdx = Math.max(0, Math.min(focusIdx, focusables.length - 1));
+        const curEl = focusables[curIdx];
+
+        if (action === 'confirm') {
+          if (curEl instanceof HTMLInputElement || curEl instanceof HTMLTextAreaElement) {
+            soundEngine.playSelect();
+            curEl.focus();
+            curEl.select();
+          } else {
+            soundEngine.playSelect();
+            curEl?.click();
+          }
+          return;
+        }
+
+        if (action === 'up' || action === 'down' || action === 'left' || action === 'right') {
+          // Blur any focused text field when navigating with controller so focus ring leads clearly
+          const active = document.activeElement as HTMLElement | null;
+          if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
+            active.blur();
+          }
+
+          const curRect = curEl.getBoundingClientRect();
+          const curCx = curRect.left + curRect.width / 2;
+          const curCy = curRect.top + curRect.height / 2;
+
+          let nextIdx = -1;
+
+          if (action === 'left' || action === 'right') {
+            // Prefer elements on the same horizontal row first
+            let bestDist = Infinity;
+            for (let i = 0; i < focusables.length; i++) {
+              if (i === curIdx) continue;
+              const r = focusables[i].getBoundingClientRect();
+              const cy = r.top + r.height / 2;
+              if (Math.abs(cy - curCy) > 36) continue;
+              const dx = r.left + r.width / 2 - curCx;
+              if (action === 'right' && dx > 12 && dx < bestDist) {
+                bestDist = dx;
+                nextIdx = i;
+              } else if (action === 'left' && dx < -12 && -dx < bestDist) {
+                bestDist = -dx;
+                nextIdx = i;
+              }
+            }
+            if (nextIdx < 0) {
+              nextIdx =
+                action === 'right'
+                  ? (curIdx + 1) % focusables.length
+                  : (curIdx - 1 + focusables.length) % focusables.length;
+            }
+          } else {
+            // Spatial vertical movement: find nearest row strictly above/below with closest horizontal alignment
+            let bestScore = Infinity;
+            for (let i = 0; i < focusables.length; i++) {
+              if (i === curIdx) continue;
+              const r = focusables[i].getBoundingClientRect();
+              const cx = r.left + r.width / 2;
+              const cy = r.top + r.height / 2;
+              const dy = cy - curCy;
+              if (action === 'down' && dy > 22) {
+                const score = dy * 2.2 + Math.abs(cx - curCx);
+                if (score < bestScore) {
+                  bestScore = score;
+                  nextIdx = i;
+                }
+              } else if (action === 'up' && dy < -22) {
+                const score = -dy * 2.2 + Math.abs(cx - curCx);
+                if (score < bestScore) {
+                  bestScore = score;
+                  nextIdx = i;
+                }
+              }
+            }
+            if (nextIdx < 0) {
+              nextIdx = action === 'down' ? 0 : focusables.length - 1;
+            }
+          }
+
+          if (nextIdx >= 0 && nextIdx !== curIdx) {
+            soundEngine.playNavigate();
+            setFocusIdx(nextIdx);
+          }
+        }
+      },
+    }),
+    [editorMode, selectedEmulatorId, focusIdx, getFocusables, onClose]
+  );
 
   const runAutoLookup = async (
     queryTitle: string,
@@ -316,16 +473,23 @@ export const GameEditorModal: React.FC<GameEditorModalProps> = ({
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">{t.editorSub}</p>
           </div>
-          <button
-            onClick={onClose}
-            className="w-9 h-9 rounded-full bg-white/5 hover:bg-white/15 flex items-center justify-center text-slate-300 hover:text-white transition"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-4">
+            <div className="hidden sm:flex items-center gap-3 text-xs text-slate-400">
+              <ButtonPrompt action="confirm" brand={brand} label={t.promptSelect} />
+              <ButtonPrompt action="back" brand={brand} label={t.promptClose} />
+            </div>
+            <button
+              onClick={onClose}
+              className="w-9 h-9 rounded-full bg-white/5 hover:bg-white/15 flex items-center justify-center text-slate-300 hover:text-white transition"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {/* Form Body */}
         <form
+          ref={modalBodyRef}
           onSubmit={handleSubmit}
           className="flex-1 overflow-y-auto console-scroll px-7 py-6 space-y-6"
         >
@@ -531,7 +695,7 @@ export const GameEditorModal: React.FC<GameEditorModalProps> = ({
                       alt="Cover preview"
                       className="w-full h-full object-cover"
                     />
-                    <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition flex items-center justify-center gap-2">
+                    <div data-art-overlay className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition flex items-center justify-center gap-2">
                       <button
                         type="button"
                         onClick={() => void handlePickImage('cover')}
@@ -574,7 +738,7 @@ export const GameEditorModal: React.FC<GameEditorModalProps> = ({
                       alt="Hero preview"
                       className="w-full h-full object-cover"
                     />
-                    <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition flex items-center justify-center gap-2">
+                    <div data-art-overlay className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition flex items-center justify-center gap-2">
                       <button
                         type="button"
                         onClick={() => void handlePickImage('hero')}
@@ -735,4 +899,6 @@ export const GameEditorModal: React.FC<GameEditorModalProps> = ({
       </motion.div>
     </div>
   );
-};
+});
+
+GameEditorModal.displayName = 'GameEditorModal';

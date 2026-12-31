@@ -28,7 +28,7 @@ function getCurtainExePath(): string | null {
 
 /**
  * Signals any active ConsoleCurtain.exe fullscreen transition overlay to close smoothly
- * once Console Mode's main window has painted its first fullscreen frame.
+ * once PadBerth's main window has painted its first fullscreen frame.
  */
 export function signalCurtainClose(): void {
   if (process.platform !== 'win32') return;
@@ -43,6 +43,26 @@ export function signalCurtainClose(): void {
     child.unref();
   } catch {
     // Ignore if no curtain is running
+  }
+}
+
+/**
+ * Forces Win32 foreground activation & Chromium render-widget focus onto PadBerth's HWND
+ * so controller and keyboard input work immediately with zero mouse click required.
+ */
+export function forceFocusWindowNative(hwnd: bigint): void {
+  if (process.platform !== 'win32' || hwnd <= 0n) return;
+  const curtainExe = getCurtainExePath();
+  if (!curtainExe) return;
+  try {
+    const child = spawn(curtainExe, [`--focus-hwnd=${hwnd.toString()}`], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+  } catch {
+    // Ignore if unavailable
   }
 }
 

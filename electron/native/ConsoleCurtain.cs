@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -12,6 +13,17 @@ namespace ConsoleCurtainApp
 {
     static class NativeMethods
     {
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
         [DllImport("user32.dll")]
         public static extern bool IsWindow(IntPtr hWnd);
 
@@ -19,7 +31,16 @@ namespace ConsoleCurtainApp
         public static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetActiveWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetFocus(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern bool AllowSetForegroundWindow(int dwProcessId);
@@ -29,6 +50,30 @@ namespace ConsoleCurtainApp
 
         [DllImport("user32.dll")]
         public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
@@ -242,8 +287,94 @@ namespace ConsoleCurtainApp
             return anyAlive;
         }
 
-        private static IntPtr FindConsoleModeWindow()
+        private static IntPtr FindChromiumRenderChild(IntPtr parentHwnd)
         {
+            IntPtr found = IntPtr.Zero;
+            NativeMethods.EnumChildWindows(parentHwnd, (child, lParam) =>
+            {
+                var sb = new StringBuilder(128);
+                NativeMethods.GetClassName(child, sb, sb.Capacity);
+                if (string.Equals(sb.ToString(), "Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase))
+                {
+                    found = child;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
+        private static void ForceActivateWindow(IntPtr targetHwnd)
+        {
+            if (targetHwnd == IntPtr.Zero || !NativeMethods.IsWindow(targetHwnd)) return;
+
+            uint targetPid;
+            uint targetThread = NativeMethods.GetWindowThreadProcessId(targetHwnd, out targetPid);
+            uint curThread = NativeMethods.GetCurrentThreadId();
+            IntPtr fgHwnd = NativeMethods.GetForegroundWindow();
+            uint fgPid;
+            uint fgThread = fgHwnd != IntPtr.Zero
+                ? NativeMethods.GetWindowThreadProcessId(fgHwnd, out fgPid)
+                : 0;
+
+            try { NativeMethods.AllowSetForegroundWindow(-1); } catch { }
+            if (targetPid > 0)
+            {
+                try { NativeMethods.AllowSetForegroundWindow((int)targetPid); } catch { }
+            }
+
+            bool attachedCur = false;
+            bool attachedFg = false;
+
+            if (targetThread != 0 && curThread != targetThread)
+                attachedCur = NativeMethods.AttachThreadInput(curThread, targetThread, true);
+            if (fgThread != 0 && fgThread != curThread && fgThread != targetThread)
+                attachedFg = NativeMethods.AttachThreadInput(fgThread, targetThread, true);
+
+            try
+            {
+                NativeMethods.ShowWindow(targetHwnd, 5); // SW_SHOW
+                NativeMethods.SwitchToThisWindow(targetHwnd, true);
+                NativeMethods.BringWindowToTop(targetHwnd);
+                NativeMethods.SetForegroundWindow(targetHwnd);
+                NativeMethods.SetActiveWindow(targetHwnd);
+
+                IntPtr renderChild = FindChromiumRenderChild(targetHwnd);
+                NativeMethods.SetFocus(renderChild != IntPtr.Zero ? renderChild : targetHwnd);
+            }
+            catch { }
+            finally
+            {
+                if (attachedFg) NativeMethods.AttachThreadInput(fgThread, targetThread, false);
+                if (attachedCur) NativeMethods.AttachThreadInput(curThread, targetThread, false);
+            }
+        }
+
+        private static bool IsSubstantialVisibleWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !NativeMethods.IsWindow(hwnd) || !NativeMethods.IsWindowVisible(hwnd))
+                return false;
+            NativeMethods.RECT rect;
+            if (!NativeMethods.GetWindowRect(hwnd, out rect)) return false;
+            return (rect.Right - rect.Left) >= 300 && (rect.Bottom - rect.Top) >= 200;
+        }
+
+        private static IntPtr FindConsoleModeWindow(Process launchedProc)
+        {
+            if (launchedProc != null)
+            {
+                try
+                {
+                    launchedProc.Refresh();
+                    if (IsSubstantialVisibleWindow(launchedProc.MainWindowHandle))
+                    {
+                        return launchedProc.MainWindowHandle;
+                    }
+                }
+                catch { }
+            }
+
+            var candidatePids = new HashSet<uint>();
             string[] procNames = { "PadBerth", "Console Mode", "electron" };
             foreach (var name in procNames)
             {
@@ -254,16 +385,38 @@ namespace ConsoleCurtainApp
                 {
                     try
                     {
-                        if (!p.HasExited && p.MainWindowHandle != IntPtr.Zero)
+                        if (!p.HasExited)
                         {
-                            return p.MainWindowHandle;
+                            candidatePids.Add((uint)p.Id);
+                            if (IsSubstantialVisibleWindow(p.MainWindowHandle))
+                            {
+                                return p.MainWindowHandle;
+                            }
                         }
                     }
                     catch { }
                     finally { p.Dispose(); }
                 }
             }
-            return IntPtr.Zero;
+
+            // Fallback: enumerate all visible top-level windows owned by PadBerth/Electron processes
+            IntPtr found = IntPtr.Zero;
+            if (candidatePids.Count > 0)
+            {
+                NativeMethods.EnumWindows((hwnd, lParam) =>
+                {
+                    if (!IsSubstantialVisibleWindow(hwnd)) return true;
+                    uint pid;
+                    NativeMethods.GetWindowThreadProcessId(hwnd, out pid);
+                    if (candidatePids.Contains(pid))
+                    {
+                        found = hwnd;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            return found;
         }
 
         [STAThread]
@@ -275,7 +428,18 @@ namespace ConsoleCurtainApp
 
             var opts = ParseArgs(args);
 
-            // Fast signal-only mode: Console Mode calls `ConsoleCurtain.exe --signal-close` once its UI is painted
+            // Fast focus-only mode: forces Win32 foreground + Chromium render widget focus onto PadBerth
+            if (opts.ContainsKey("focus-hwnd"))
+            {
+                long focusLong = 0;
+                if (long.TryParse(opts["focus-hwnd"], out focusLong) && focusLong != 0)
+                {
+                    ForceActivateWindow(new IntPtr(focusLong));
+                }
+                return;
+            }
+
+            // Fast signal-only mode: PadBerth calls `ConsoleCurtain.exe --signal-close` once its UI is painted
             if (opts.ContainsKey("signal-close"))
             {
                 try
@@ -386,14 +550,14 @@ namespace ConsoleCurtainApp
                 var form = new CurtainForm(gameTitle, curtainBounds);
                 form.Show();
                 form.BringToFront();
-                NativeMethods.SetForegroundWindow(form.Handle);
+                ForceActivateWindow(form.Handle);
                 Application.DoEvents();
 
-                // Grant any launched Console Mode process permission to take Windows foreground focus
-                // so Windows automatically hides the bottom taskbar without requiring a click.
+                // Grant any launched PadBerth process permission to take Windows foreground focus
+                // so Windows automatically hides the bottom taskbar and accepts controller/keyboard immediately.
                 try { NativeMethods.AllowSetForegroundWindow(-1); } catch { }
 
-                // Launch Console Mode immediately while the dark curtain hides the desktop!
+                // Launch PadBerth immediately while the dark curtain hides the desktop!
                 int elapsedMin = Math.Max(0, (int)Math.Round((DateTime.UtcNow - startedAt).TotalMinutes));
                 string extraArgs = string.IsNullOrEmpty(relaunchAppDir)
                     ? string.Format("--game-returned=\"{0}\" --elapsed={1}", gameId, elapsedMin)
@@ -416,44 +580,63 @@ namespace ConsoleCurtainApp
                 }
                 catch { }
 
-                // Wait for Console Mode's fullscreen window to finish painting and signal READY_EVENT_NAME
+                // Wait for PadBerth's fullscreen window to finish painting and signal READY_EVENT_NAME
                 // (or auto-close after 9 seconds safety cap)
                 var waitThread = new Thread(() =>
                 {
                     readyEvent.WaitOne(9000);
-                    // Wait briefly so Electron's first fullscreen frame is painted
-                    Thread.Sleep(100);
+
+                    // Wait until PadBerth's real fullscreen window is visible before handing over focus
+                    IntPtr targetHwnd = IntPtr.Zero;
+                    for (int attempt = 0; attempt < 50; attempt++)
+                    {
+                        targetHwnd = FindConsoleModeWindow(launchedProc);
+                        if (targetHwnd != IntPtr.Zero) break;
+                        Thread.Sleep(30);
+                    }
+                    // Allow Electron's first painted frame to settle
+                    Thread.Sleep(80);
+
                     try
                     {
                         if (!form.IsDisposed)
                         {
                             form.BeginInvoke((Action)(() =>
                             {
-                                // Since ConsoleCurtain is currently the active foreground window,
-                                // transferring focus directly to Console Mode guarantees Windows
-                                // hides the bottom taskbar immediately with zero extra click needed!
+                                // Transfer Win32 foreground + Chromium render widget focus directly to PadBerth
+                                // so controller & keyboard work on the very first press with ZERO mouse click needed!
                                 form.TopMost = false;
-                                IntPtr targetHwnd = IntPtr.Zero;
-                                if (launchedProc != null)
-                                {
-                                    try
-                                    {
-                                        launchedProc.Refresh();
-                                        targetHwnd = launchedProc.MainWindowHandle;
-                                    }
-                                    catch { }
-                                }
                                 if (targetHwnd == IntPtr.Zero)
                                 {
-                                    targetHwnd = FindConsoleModeWindow();
+                                    targetHwnd = FindConsoleModeWindow(launchedProc);
                                 }
                                 if (targetHwnd != IntPtr.Zero)
                                 {
-                                    try { NativeMethods.AllowSetForegroundWindow(-1); } catch { }
-                                    NativeMethods.ShowWindow(targetHwnd, 5); // SW_SHOW
-                                    NativeMethods.BringWindowToTop(targetHwnd);
-                                    NativeMethods.SetForegroundWindow(targetHwnd);
+                                    ForceActivateWindow(targetHwnd);
                                 }
+                                form.Hide();
+                            }));
+                        }
+                    }
+                    catch { }
+
+                    // Verify PadBerth kept foreground after the curtain hid; re-assert once if needed
+                    Thread.Sleep(110);
+                    if (targetHwnd == IntPtr.Zero)
+                    {
+                        targetHwnd = FindConsoleModeWindow(launchedProc);
+                    }
+                    if (targetHwnd != IntPtr.Zero)
+                    {
+                        ForceActivateWindow(targetHwnd);
+                    }
+
+                    try
+                    {
+                        if (!form.IsDisposed)
+                        {
+                            form.BeginInvoke((Action)(() =>
+                            {
                                 form.Close();
                                 Application.ExitThread();
                             }));

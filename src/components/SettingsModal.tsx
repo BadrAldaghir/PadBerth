@@ -209,9 +209,35 @@ export const SettingsModal = forwardRef<SettingsModalHandle, SettingsModalProps>
             activeEl.dispatchEvent(new Event('input', { bubbles: true }));
             activeEl.dispatchEvent(new Event('change', { bubbles: true }));
             soundEngine.playNavigate();
-          } else if (action === 'left') {
-            soundEngine.playNavigate();
-            setNavArea('sidebar');
+          } else if (activeEl) {
+            // Support horizontal navigation across same-row button groups (e.g., Startup Modes, Language Grid)
+            const curRect = activeEl.getBoundingClientRect();
+            const curCy = curRect.top + curRect.height / 2;
+            let bestIdx = -1;
+            let bestDist = Infinity;
+
+            for (let i = 0; i < focusables.length; i++) {
+              if (i === clamped) continue;
+              const r = focusables[i].getBoundingClientRect();
+              const cy = r.top + r.height / 2;
+              if (Math.abs(cy - curCy) > 36) continue;
+              const dx = r.left - curRect.left;
+              if (action === 'right' && dx > 10 && dx < bestDist) {
+                bestDist = dx;
+                bestIdx = i;
+              } else if (action === 'left' && dx < -10 && -dx < bestDist) {
+                bestDist = -dx;
+                bestIdx = i;
+              }
+            }
+
+            if (bestIdx >= 0) {
+              soundEngine.playNavigate();
+              setContentIdx(bestIdx);
+            } else if (action === 'left') {
+              soundEngine.playNavigate();
+              setNavArea('sidebar');
+            }
           }
         } else if (action === 'confirm') {
           soundEngine.playSelect();
