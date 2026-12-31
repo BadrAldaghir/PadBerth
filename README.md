@@ -16,6 +16,10 @@
   <img alt="Privacy" src="https://img.shields.io/badge/Accounts%20%2F%20API%20Keys-None%20Required-10b981?style=for-the-badge" />
 </p>
 
+<p align="center">
+  <img src="assets/padberth-preview.jpg" alt="PadBerth — Turn Any Windows PC Into a Living-Room Gaming Console" width="100%" />
+</p>
+
 ---
 
 ## Overview
